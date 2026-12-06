@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 _E2EE_LOCK_TIMEOUT_SECONDS = 60.0
 
-app = typer.Typer(no_args_is_help=True)
+app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 auth_app = typer.Typer(no_args_is_help=True)
 app.add_typer(auth_app, name="auth")
 e2ee_app = typer.Typer(no_args_is_help=True, help="Manage end-to-end encryption for this device.")
@@ -393,13 +393,16 @@ def e2ee_verify(
     emoji: bool = typer.Option(
         False,
         "--emoji",
-        help="Compare emoji with another of your verified devices instead of using secret storage",
+        help="Compare emoji or numbers with another verified device instead of a recovery key",
     ),
     config: Path | None = typer.Option(None, "--config", help="Config file to read"),
 ) -> None:
     """Verify this device with the account's cross-signing key from secret storage."""
     from matrix_mcp.e2ee import MatrixE2EE
 
+    if emoji and use_passphrase:
+        typer.echo("--emoji and --passphrase cannot be combined", err=True)
+        raise typer.Exit(1)
     settings = _load_credentials(config)
     if emoji:
         _verify_with_emoji(settings)
@@ -423,18 +426,24 @@ def e2ee_verify(
 
 def _verify_with_emoji(settings: MatrixMCPConfig) -> None:
     from matrix_mcp.e2ee import MatrixE2EE
+    from matrix_mcp.sas_verification import VerificationCancelledError
 
     async def confirm(verification: SasVerification) -> bool:
-        typer.echo("  ".join(f"{symbol} {name}" for symbol, name in verification.emoji))
+        if verification.emoji:
+            typer.echo("  ".join(f"{symbol} {name}" for symbol, name in verification.emoji))
         if verification.decimals is not None:
             typer.echo(" ".join(str(number) for number in verification.decimals))
-        return await _ask("Does the other device show the same emoji, in the same order?")
+        question = (
+            "Does the other device show the same emoji, in the same order?"
+            if verification.emoji
+            else "Does the other device show the same numbers, in the same order?"
+        )
+        try:
+            return await _ask(question)
+        except typer.Abort as exc:
+            code = "m.user"
+            raise VerificationCancelledError(code, "User cancelled") from exc
 
-    typer.echo(
-        f"Waiting for a verification request for device {settings.device_id}. In another "
-        "verified client of this account, open the session list, select this device, and "
-        "choose Verify."
-    )
     try:
         result = asyncio.run(MatrixE2EE(settings).verify_with_device(confirm, typer.echo))
     except (RuntimeError, ValueError) as exc:
@@ -442,8 +451,8 @@ def _verify_with_emoji(settings: MatrixMCPConfig) -> None:
         raise typer.Exit(1) from exc
     if not result.signed:
         typer.echo(
-            f"Verified with device {result.verified_by}, but it has not signed this device "
-            "yet; check the session list there"
+            f"Verified with device {result.verified_by}, but could not confirm this device is "
+            "cross-signed; check the session list there"
         )
         return
     typer.echo(f"Device {settings.device_id} verified by device {result.verified_by}")

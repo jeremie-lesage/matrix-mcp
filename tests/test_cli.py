@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -824,6 +825,47 @@ def test_e2ee_verify_uses_the_prompted_secret(
         assert "Wrong recovery key" in result.output
 
 
+@pytest.mark.parametrize("arguments", [[], ["--passphrase"]])
+def test_e2ee_verify_does_not_render_secrets_in_unexpected_tracebacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+) -> None:
+    config = tmp_path / "config.json"
+    write_config(config)
+    secret = "placeholder-recovery-credential"
+
+    async def unexpected(_device: FakeE2EE, **_credentials: str) -> DeviceVerification:
+        msg = "unexpected verify failure"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("typer.prompt", lambda *_args, **_kwargs: secret)
+    monkeypatch.setattr(FakeE2EE, "verify_device", unexpected)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+
+    # Invoke Typer itself: CliRunner bypasses its traceback configuration.
+    with pytest.raises(AssertionError, match="unexpected verify failure") as error:
+        app(args=["e2ee", "verify", *arguments, "--config", str(config)])
+    sys.excepthook(error.type, error.value, error.value.__traceback__)
+
+    output = capsys.readouterr()
+    assert "unexpected verify failure" in output.err
+    assert secret not in output.out
+    assert secret not in output.err
+
+
+def test_e2ee_verify_rejects_combining_passphrase_and_emoji(tmp_path: Path) -> None:
+    result = CliRunner().invoke(
+        app,
+        ["e2ee", "verify", "--passphrase", "--emoji", "--config", str(tmp_path / "config.json")],
+    )
+
+    assert result.exit_code == 1
+    assert "--emoji and --passphrase cannot be combined" in result.stderr
+    assert not FakeE2EE.instances
+
+
 @pytest.mark.parametrize(("answer", "exit_code"), [("y", 0), ("n", 1)])
 def test_e2ee_verify_with_emoji_asks_the_user_to_compare(
     tmp_path: Path, answer: str, exit_code: int
@@ -838,10 +880,36 @@ def test_e2ee_verify_with_emoji_asks_the_user_to_compare(
     assert result.exit_code == exit_code
     assert "🐶 Dog  🐱 Cat" in result.output
     assert "1 2 3" in result.output
+    assert "Does the other device show the same emoji, in the same order?" in result.output
     if exit_code == 0:
         assert "Device TESTDEVICE verified by device ELEMENT" in result.output
     else:
         assert "did not match" in result.output
+
+
+def test_e2ee_verify_prompts_about_numbers_for_decimal_only_sas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.json"
+    write_config(config)
+
+    async def decimal_only(
+        _device: FakeE2EE,
+        confirm: Callable[[Any], Awaitable[bool]],
+        _notify: Callable[[str], None],
+    ) -> InteractiveVerification:
+        assert await confirm(SimpleNamespace(emoji=[], decimals=(1234, 5678, 9012)))
+        return InteractiveVerification("ELEMENT", signed=True)
+
+    monkeypatch.setattr(FakeE2EE, "verify_with_device", decimal_only)
+    result = CliRunner().invoke(
+        app, ["e2ee", "verify", "--emoji", "--config", str(config)], input="y\n"
+    )
+
+    assert result.exit_code == 0
+    assert "1234 5678 9012" in result.output
+    assert "Does the other device show the same numbers, in the same order?" in result.output
+    assert "same emoji" not in result.output
 
 
 def test_auth_logout_removes_the_device_encryption_store(tmp_path: Path) -> None:
@@ -906,6 +974,7 @@ def test_e2ee_verify_with_emoji_reports_unusable_credentials(
 
     assert result.exit_code == 1
     assert "needs a Matrix user, device ID, and access token" in result.output
+    assert "Waiting for a verification request" not in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
 

@@ -44,13 +44,14 @@ matrix-mcp e2ee verify
 It prompts for the recovery key; pass `--passphrase` to use the secret storage passphrase instead.
 Your other clients then list the device as verified.
 
-Without the recovery key, compare emoji with another verified client instead:
+Without the recovery key, compare emoji (or numbers, if that's what the other client offers) with another verified client instead:
 
 ```bash
 matrix-mcp e2ee verify --emoji
 ```
 
-While it waits, open the session list in the other client, select the Matrix MCP device, and choose to verify it; confirm in the terminal when both show the same emoji.
+While it waits, open the session list in the other client, select the Matrix MCP device, and choose to verify it; confirm in the terminal when both show the same emoji or numbers.
+The command waits up to 5 minutes and holds the device's encryption store while it waits. Pause other `matrix-mcp` calls using that device until verification finishes.
 
 ## Encrypted Direct Chats and Search
 

@@ -47,6 +47,25 @@ def test_verification_matches_the_other_device_step_by_step() -> None:
     assert verification.done() == {"transaction_id": other.transaction_id}
 
 
+@pytest.mark.parametrize("method", ["emoji", "decimal"])
+def test_only_negotiated_codes_are_shown(method: str) -> None:
+    other = InitiatingDevice(USER, "ELEMENT")
+    verification = responder(other)
+    accept = verification.receive_start(other.start((method,)))
+    emoji_indices, decimals = other.receive_key(
+        accept, verification.receive_key(other.key()), DEVICE
+    )
+
+    assert accept["short_authentication_string"] == [method]
+    assert verification.short_authentication_strings == (method,)
+    if method == "emoji":
+        assert verification.emoji == [NioSas.emoji[index] for index in emoji_indices]
+        assert verification.decimals is None
+    else:
+        assert not verification.emoji
+        assert verification.decimals == decimals
+
+
 def test_mac_received_before_the_user_confirms_still_counts() -> None:
     other = InitiatingDevice(USER, "ELEMENT")
     verification = responder(other)
@@ -58,6 +77,20 @@ def test_mac_received_before_the_user_confirms_still_counts() -> None:
     verification.confirm()
 
     assert verification.finished
+    with pytest.raises(VerificationCancelledError) as cancelled:
+        verification.receive_mac(other.mac(DEVICE))
+    assert cancelled.value.code == "m.unexpected_message"
+
+
+def test_mac_before_key_exchange_is_rejected() -> None:
+    other = InitiatingDevice(USER, "ELEMENT")
+    verification = responder(other)
+    verification.receive_start(other.start())
+
+    with pytest.raises(VerificationCancelledError) as cancelled:
+        verification.receive_mac({"transaction_id": other.transaction_id, "mac": {}, "keys": ""})
+
+    assert cancelled.value.code == "m.unexpected_message"
 
 
 def test_a_mac_for_another_device_key_cancels() -> None:

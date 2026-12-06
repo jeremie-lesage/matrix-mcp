@@ -30,14 +30,16 @@ class SecretStorageError(ValueError):
 
 def decode_recovery_key(recovery_key: str) -> bytes:
     """Decode a base58 recovery key, as shown by Matrix clients, into its 32-byte key."""
+    digits = "".join(recovery_key.split())
     number = 0
-    for character in "".join(recovery_key.split()):
+    for character in digits:
         digit = _BASE58_ALPHABET.find(character)
         if digit < 0:
             msg = "The recovery key contains a character that is not base58"
             raise SecretStorageError(msg)
         number = number * 58 + digit
-    raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    leading_zeroes = len(digits) - len(digits.lstrip("1"))
+    raw = bytes(leading_zeroes) + number.to_bytes((number.bit_length() + 7) // 8, "big")
     parity = 0
     for byte in raw:
         parity ^= byte
@@ -58,7 +60,10 @@ def passphrase_key(passphrase: str, key_description: dict[str, Any]) -> bytes:
     if (
         not isinstance(salt, str)
         or not isinstance(iterations, int)
+        or isinstance(iterations, bool)
         or not 0 < iterations <= _MAX_PBKDF2_ITERATIONS
+        or not isinstance(bits, int)
+        or isinstance(bits, bool)
         or bits != 8 * _KEY_BYTES
     ):
         msg = "The secret storage key has invalid passphrase parameters"
@@ -74,28 +79,33 @@ def check_key(key: bytes, key_description: dict[str, Any]) -> None:
         msg = "The secret storage key uses an unsupported algorithm"
         raise SecretStorageError(msg)
     iv, mac = key_description.get("iv"), key_description.get("mac")
-    if not isinstance(iv, str) or not isinstance(mac, str):
+    if iv is None or mac is None:
         return
-    _, expected = _encrypt(key, "", bytes(_KEY_BYTES), _unpadded_b64decode(iv))
-    if not hmac.compare_digest(expected, _unpadded_b64decode(mac)):
+    try:
+        _, expected = _encrypt(key, "", bytes(_KEY_BYTES), _unpadded_b64decode(iv))
+        published_mac = _unpadded_b64decode(mac)
+    except (TypeError, ValueError) as exc:
+        msg = "The secret storage key check is malformed"
+        raise SecretStorageError(msg) from exc
+    if not hmac.compare_digest(expected, published_mac):
         msg = "Wrong recovery key or passphrase"
         raise SecretStorageError(msg)
 
 
 def decrypt_secret(key: bytes, name: str, encrypted: dict[str, Any]) -> str:
     """Decrypt one secret from its account data, after checking its MAC."""
+    aes_key, mac_key = _derive_keys(key, name)
     try:
         iv = _unpadded_b64decode(encrypted["iv"])
         ciphertext = _unpadded_b64decode(encrypted["ciphertext"])
         mac = _unpadded_b64decode(encrypted["mac"])
+        decryptor = Cipher(algorithms.AES(aes_key), modes.CTR(iv)).decryptor()
     except (KeyError, TypeError, ValueError) as exc:
         msg = f"The stored {name} secret is malformed"
         raise SecretStorageError(msg) from exc
-    aes_key, mac_key = _derive_keys(key, name)
     if not hmac.compare_digest(hmac.digest(mac_key, ciphertext, "sha256"), mac):
         msg = f"Wrong recovery key or passphrase, or the stored {name} secret is damaged"
         raise SecretStorageError(msg)
-    decryptor = Cipher(algorithms.AES(aes_key), modes.CTR(iv)).decryptor()
     plaintext = decryptor.update(ciphertext) + decryptor.finalize()
     try:
         return plaintext.decode()
@@ -120,7 +130,7 @@ def signing_key(secret: str) -> Ed25519PrivateKey:
 def public_key(key: Ed25519PrivateKey) -> str:
     """The unpadded base64 public key, as Matrix publishes it."""
     raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    return _unpadded_b64encode(raw)
+    return unpadded_b64encode(raw)
 
 
 def sign_json(obj: dict[str, Any], key: Ed25519PrivateKey, user_id: str) -> dict[str, Any]:
@@ -128,18 +138,26 @@ def sign_json(obj: dict[str, Any], key: Ed25519PrivateKey, user_id: str) -> dict
     signed_part = {
         name: value for name, value in obj.items() if name not in ("signatures", "unsigned")
     }
-    signature = _unpadded_b64encode(key.sign(canonical_json(signed_part)))
-    signatures = dict(obj.get("signatures") or {})
+    signature = unpadded_b64encode(key.sign(canonical_json(signed_part)))
+    existing = obj.get("signatures")
+    signatures = existing.copy() if isinstance(existing, dict) else {}
+    user_signatures = signatures.get(user_id)
     signatures[user_id] = {
-        **signatures.get(user_id, {}),
+        **(user_signatures if isinstance(user_signatures, dict) else {}),
         f"ed25519:{public_key(key)}": signature,
     }
     return {**signed_part, "signatures": signatures}
 
 
-def signature_is_valid(obj: dict[str, Any], user_id: str, key: str) -> bool:
+def signature_is_valid(
+    obj: dict[str, Any], user_id: str, key: str, *, key_id: str | None = None
+) -> bool:
     """Whether the object carries a valid signature from the user's Ed25519 public key."""
-    signature = (obj.get("signatures") or {}).get(user_id, {}).get(f"ed25519:{key}")
+    signatures = obj.get("signatures")
+    user_signatures = signatures.get(user_id) if isinstance(signatures, dict) else None
+    if not isinstance(user_signatures, dict):
+        return False
+    signature = user_signatures.get(f"ed25519:{key}" if key_id is None else key_id)
     if not isinstance(signature, str):
         return False
     signed_part = {
@@ -176,5 +194,6 @@ def _unpadded_b64decode(value: str) -> bytes:
     return base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
 
 
-def _unpadded_b64encode(value: bytes) -> str:
+def unpadded_b64encode(value: bytes) -> str:
+    """Encode bytes as unpadded Matrix base64."""
     return base64.b64encode(value).decode().rstrip("=")

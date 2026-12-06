@@ -39,7 +39,9 @@ def test_recovery_key_decodes_with_or_without_spaces() -> None:
     assert decode_recovery_key(text.replace(" ", "")) == KEY
 
 
-@pytest.mark.parametrize("mangle", [lambda text: text[:-1], lambda text: text.replace("1", "2")])
+@pytest.mark.parametrize(
+    "mangle", [lambda text: text[:-1], lambda text: text.replace("1", "2"), lambda text: "1" + text]
+)
 def test_mistyped_recovery_key_is_refused(mangle: Callable[[str], str]) -> None:
     text = recovery_key(KEY)
     mangled = mangle(text)
@@ -65,6 +67,12 @@ def test_key_check_refuses_unknown_algorithms() -> None:
         check_key(KEY, {**key_description(KEY), "algorithm": "m.other"})
 
 
+@pytest.mark.parametrize(("field", "value"), [("iv", "!"), ("iv", "AA"), ("mac", "!")])
+def test_key_check_reports_corrupt_metadata(field: str, value: str) -> None:
+    with pytest.raises(SecretStorageError, match="malformed"):
+        check_key(KEY, {**key_description(KEY), field: value})
+
+
 def test_passphrase_derives_the_storage_key() -> None:
     params = {"algorithm": "m.pbkdf2", "salt": "salt", "iterations": 1000}
     assert passphrase_key("correct horse", {"passphrase": params}) == pbkdf2_key(
@@ -81,6 +89,17 @@ def test_secret_decrypts_and_detects_tampering() -> None:
         decrypt_secret(KEY, "m.cross_signing.master", encrypted)
     with pytest.raises(SecretStorageError, match="malformed"):
         decrypt_secret(KEY, "m.cross_signing.self_signing", {"iv": encrypted["iv"]})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("iv", "!"), ("iv", "AA"), ("mac", "!"), ("ciphertext", "!")]
+)
+def test_decrypt_reports_corrupt_metadata(field: str, value: str) -> None:
+    name = "m.cross_signing.self_signing"
+    encrypted = encrypt_secret(KEY, name, b"secret", bytes(16))
+
+    with pytest.raises(SecretStorageError, match="malformed"):
+        decrypt_secret(KEY, name, {**encrypted, field: value})
 
 
 def test_signing_key_round_trips_its_seed() -> None:
@@ -118,7 +137,14 @@ def test_signature_covers_the_canonical_object_and_keeps_other_signatures() -> N
 
 @pytest.mark.parametrize(
     "change",
-    [{"iterations": 10**12}, {"iterations": 0}, {"bits": 2**40}, {"bits": 512}],
+    [
+        {"iterations": 10**12},
+        {"iterations": 0},
+        {"iterations": True},
+        {"bits": 2**40},
+        {"bits": 512},
+        {"bits": False},
+    ],
 )
 def test_passphrase_parameters_out_of_bounds_are_refused(change: dict[str, int]) -> None:
     params = {"algorithm": "m.pbkdf2", "salt": "salt", "iterations": 1000, **change}
@@ -150,3 +176,23 @@ def test_signature_check_accepts_only_a_valid_signature() -> None:
     assert not signature_is_valid(forged, USER, public_key(key))
     malformed = {**signed, "signatures": {USER: {key_id: "not base64!"}}}
     assert not signature_is_valid(malformed, USER, public_key(key))
+
+
+def test_signature_can_be_looked_up_by_device_id() -> None:
+    key = Ed25519PrivateKey.generate()
+    signed = sign_json({"user_id": USER, "device_id": "DEVICE"}, key, USER)
+    signed["signatures"][USER]["ed25519:DEVICE"] = signed["signatures"][USER].pop(
+        f"ed25519:{public_key(key)}"
+    )
+
+    assert signature_is_valid(signed, USER, public_key(key), key_id="ed25519:DEVICE")
+    assert not signature_is_valid(signed, USER, public_key(key))
+
+
+@pytest.mark.parametrize("signatures", ["not a dict", {USER: ["not a dict"]}, {USER: None}])
+def test_malformed_signature_maps_can_be_replaced(signatures: object) -> None:
+    key = Ed25519PrivateKey.generate()
+    device = {"user_id": USER, "device_id": "DEVICE", "signatures": signatures}
+
+    assert not signature_is_valid(device, USER, public_key(key))
+    assert signature_is_valid(sign_json(device, key, USER), USER, public_key(key))

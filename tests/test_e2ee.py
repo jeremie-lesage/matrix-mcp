@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientConnectionError, web
 from aiohttp.test_utils import TestServer
 from anyio import Path as AsyncPath
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -17,9 +18,11 @@ from nio import AsyncClient, AsyncClientConfig
 from nio.crypto import Olm
 from nio.crypto.key_export import decrypt_and_read, encrypt_and_save
 from peewee import OperationalError
+from typer.testing import CliRunner
 
+from matrix_mcp.cli import app
 from matrix_mcp.config import MatrixMCPConfig
-from matrix_mcp.cross_signing import SecretStorageError
+from matrix_mcp.cross_signing import SecretStorageError, signature_is_valid
 from matrix_mcp.e2ee import (
     MISSING_ROOM_KEY,
     E2EEUnavailableError,
@@ -28,8 +31,9 @@ from matrix_mcp.e2ee import (
     e2ee_store_path,
     undelivered_devices,
 )
+from matrix_mcp.matrix_http import MatrixHTTP
 from matrix_mcp.sas_verification import SasVerification, VerificationCancelledError
-from tests.sas_helpers import InitiatingDevice, signed_device_keys
+from tests.sas_helpers import InitiatingDevice, canonical, signed_device_keys
 from tests.secret_storage_helpers import (
     encrypt_secret,
     key_description,
@@ -39,7 +43,7 @@ from tests.secret_storage_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
 USER = "@alice:example.com"
@@ -64,11 +68,20 @@ class CryptoEndpoint:
     invited: list[str] = field(default_factory=list)
     history_visibility: str | None = None
     members_status: int = 200
-    account_data: dict[str, dict[str, Any]] = field(default_factory=dict)
+    account_data: dict[str, Any] = field(default_factory=dict)
+    master_keys: dict[str, Any] | None = None
     self_signing_keys: dict[str, Any] | None = None
     signature_uploads: list[dict[str, Any]] = field(default_factory=list)
+    signature_failures: dict[str, Any] = field(default_factory=dict)
+    keep_existing_signatures: bool = False
     long_poll_batches: list[list[dict[str, Any]]] = field(default_factory=list)
+    replay_batches: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    sync_status: int = 200
+    idle_poll_started: asyncio.Event | None = None
+    release_idle_poll: asyncio.Event = field(default_factory=asyncio.Event)
     sent_to_device: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    failing_to_device: str | None = None
+    to_device_failure_status: int = 403
     other_device: Any = None
     key_queries: int = 0
     failing_key_queries_from: int | None = None
@@ -90,18 +103,7 @@ class CryptoEndpoint:
             assert isinstance(body, dict)
             return self.upload(body)
         if path == "/_matrix/client/v3/sync":
-            self.batch += 1
-            queue = self.long_poll_batches if "timeout" in request.query else self.to_device_batches
-            events = queue.pop(0) if queue else []
-            rooms: dict[str, Any] = {"join": {ROOM: {}}} if self.sync_lists_room else {}
-            return web.json_response(
-                {
-                    "next_batch": f"batch-{self.batch}",
-                    "to_device": {"events": events},
-                    "device_one_time_keys_count": {"signed_curve25519": self.one_time_keys},
-                    "rooms": rooms,
-                }
-            )
+            return await self.sync(request)
         if path.endswith("/joined_members"):
             return web.json_response({"joined": {USER: {}}})
         if path.endswith("/members"):
@@ -123,6 +125,34 @@ class CryptoEndpoint:
             return web.json_response({"one_time_keys": {}, "failures": {}})
         return self.cross_signing(path, body)
 
+    async def sync(self, request: web.Request) -> web.Response:
+        self.batch += 1
+        token = f"batch-{self.batch}"
+        since = request.query.get("since", "")
+        long_poll = "timeout" in request.query
+        queue = self.long_poll_batches if long_poll else self.to_device_batches
+        if since in self.replay_batches:
+            events = self.replay_batches[since]
+        else:
+            events = queue.pop(0) if queue else []
+            if any(event.get("type", "").startswith("m.key.verification.") for event in events):
+                # A cancelled long poll does not consume its batch: the next request can
+                # replay the same events by reusing the last acknowledged token.
+                self.replay_batches[since] = events
+        if long_poll and not events and self.idle_poll_started is not None:
+            self.idle_poll_started.set()
+            await self.release_idle_poll.wait()
+        rooms: dict[str, Any] = {"join": {ROOM: {}}} if self.sync_lists_room else {}
+        return web.json_response(
+            {
+                "next_batch": token,
+                "to_device": {"events": events},
+                "device_one_time_keys_count": {"signed_curve25519": self.one_time_keys},
+                "rooms": rooms,
+            },
+            status=self.sync_status,
+        )
+
     def cross_signing(self, path: str, body: Any) -> web.Response:
         if path == "/_matrix/client/v3/keys/query":
             self.key_queries += 1
@@ -133,28 +163,52 @@ class CryptoEndpoint:
             )
             failures = {"example.com": {"errcode": "M_UNKNOWN"}} if failing else {}
             response: dict[str, Any] = {"device_keys": {USER: devices}, "failures": failures}
+            if self.master_keys is not None:
+                response["master_keys"] = {USER: self.master_keys}
             if self.self_signing_keys is not None:
                 response["self_signing_keys"] = {USER: self.self_signing_keys}
             return web.json_response(response)
         if path == "/_matrix/client/v3/keys/signatures/upload":
             assert isinstance(body, dict)
             self.signature_uploads.append(body)
-            return web.json_response({"failures": {}})
+            if not self.signature_failures:
+                self.save_device_signatures(body[USER][DEVICE])
+            return web.json_response({"failures": self.signature_failures})
         if path.startswith("/_matrix/client/v3/sendToDevice/"):
             assert isinstance(body, dict)
-            event_type = path.split("/")[5]
-            for devices in body["messages"].values():
-                for content in devices.values():
-                    self.sent_to_device.append((event_type, content))
-                    if self.other_device is not None:
-                        self.long_poll_batches.append(self.other_device.answer(event_type, content))
-            return web.json_response({})
+            return self.send_to_device(path.split("/")[5], body)
         stored = None
         if path.startswith(f"/_matrix/client/v3/user/{USER}/account_data/"):
             stored = self.account_data.get(path.rsplit("/", 1)[1])
         if stored is None:
             return web.json_response({"errcode": "M_NOT_FOUND"}, status=404)
         return web.json_response(stored)
+
+    def save_device_signatures(self, device: dict[str, Any]) -> None:
+        if self.keep_existing_signatures and self.device_keys is not None:
+            # Like Synapse, retain existing signature IDs instead of overwriting them.
+            signatures = device["signatures"]
+            current = self.device_keys["signatures"][USER]
+            device = {**device, "signatures": {**signatures, USER: {**signatures[USER], **current}}}
+        self.device_keys = device
+
+    def send_to_device(self, event_type: str, body: dict[str, Any]) -> web.Response:
+        if event_type == self.failing_to_device:
+            status = self.to_device_failure_status
+            if status == 502:
+                return web.Response(
+                    text="<html>Bad Gateway</html>", content_type="text/html", status=status
+                )
+            errcode = "M_FORBIDDEN" if status == 403 else "M_UNKNOWN"
+            return web.json_response({"errcode": errcode}, status=status)
+        for devices in body["messages"].values():
+            for content in devices.values():
+                self.sent_to_device.append((event_type, content))
+                if self.other_device is not None:
+                    events = self.other_device.answer(event_type, content)
+                    if events:
+                        self.long_poll_batches.append(events)
+        return web.json_response({})
 
     def upload(self, body: dict[str, Any]) -> web.Response:
         if self.upload_status != 200:
@@ -186,7 +240,10 @@ async def homeserver() -> AsyncIterator[tuple[MatrixMCPConfig, CryptoEndpoint]]:
             device_id=DEVICE,
             access_token="test-token",
         )
-        yield config, endpoint
+        try:
+            yield config, endpoint
+        finally:
+            endpoint.release_idle_poll.set()
 
 
 def megolm_event(event_id: str, content: dict[str, Any]) -> dict[str, Any]:
@@ -919,7 +976,7 @@ def self_sign(device: dict[str, Any]) -> str:
 
 def with_secret_storage(
     endpoint: CryptoEndpoint, passphrase: dict[str, Any] | None = None, key: bytes = STORAGE_KEY
-) -> None:
+) -> Ed25519PrivateKey:
     secret = unpadded(SELF_SIGNING_SEED).encode()
     endpoint.account_data = {
         "m.secret_storage.default_key": {"key": STORAGE_KEY_ID},
@@ -932,11 +989,25 @@ def with_secret_storage(
             }
         },
     }
-    endpoint.self_signing_keys = {
+    master = Ed25519PrivateKey.generate()
+    publish_cross_signing_keys(endpoint, master)
+    return master
+
+
+def publish_cross_signing_keys(endpoint: CryptoEndpoint, master: Ed25519PrivateKey) -> None:
+    master_id = unpadded(master.public_key().public_bytes_raw())
+    endpoint.master_keys = {
+        "user_id": USER,
+        "usage": ["master"],
+        "keys": {f"ed25519:{master_id}": master_id},
+    }
+    ssk = {
         "user_id": USER,
         "usage": ["self_signing"],
         "keys": {f"ed25519:{self_signing_id()}": self_signing_id()},
     }
+    signature = unpadded(master.sign(canonical(ssk).encode()))
+    endpoint.self_signing_keys = {**ssk, "signatures": {USER: {f"ed25519:{master_id}": signature}}}
 
 
 async def test_verify_signs_this_device_with_the_self_signing_key(
@@ -989,8 +1060,6 @@ async def test_verify_skips_an_already_signed_device(
     with_secret_storage(endpoint)
     e2ee = MatrixE2EE(config, store_path=tmp_path / "store")
     await e2ee.verify_device(recovery_key=recovery_key(STORAGE_KEY))
-    assert endpoint.device_keys is not None
-    endpoint.device_keys = endpoint.signature_uploads[0][USER][DEVICE]
 
     result = await e2ee.verify_device(recovery_key=recovery_key(STORAGE_KEY))
 
@@ -1016,6 +1085,30 @@ async def test_verify_skips_an_already_signed_device(
             ),
             "not the account's published one",
         ),
+        (
+            lambda endpoint: endpoint.self_signing_keys.update(keys=[]),
+            "not the account's published one",
+        ),
+        (lambda endpoint: setattr(endpoint, "master_keys", None), "master key"),
+        (lambda endpoint: endpoint.self_signing_keys.pop("signatures"), "master key"),
+        (
+            lambda endpoint: endpoint.self_signing_keys["signatures"][USER].update(
+                dict.fromkeys(endpoint.master_keys["keys"], unpadded(bytes(64)))
+            ),
+            "master key",
+        ),
+        (
+            lambda endpoint: endpoint.account_data.update(
+                {"m.secret_storage.default_key": {"key": []}}
+            ),
+            "secret storage",
+        ),
+        (
+            lambda endpoint: endpoint.account_data.update(
+                {"m.cross_signing.self_signing": {"encrypted": []}}
+            ),
+            "no m.cross_signing.self_signing secret",
+        ),
     ],
 )
 async def test_verify_refuses_without_a_usable_self_signing_key(
@@ -1029,6 +1122,41 @@ async def test_verify_refuses_without_a_usable_self_signing_key(
     change(endpoint)
 
     with pytest.raises(SecretStorageError, match=error):
+        await MatrixE2EE(config, store_path=tmp_path / "store").verify_device(
+            recovery_key=recovery_key(STORAGE_KEY)
+        )
+
+    assert endpoint.signature_uploads == []
+
+
+@pytest.mark.parametrize("obj", ["master_keys", "self_signing_keys"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("user_id", "@other:example.com"), ("usage", ["other"]), ("keys", {"ed25519:extra": "extra"})],
+)
+async def test_recovery_verification_rejects_cross_signing_keys_with_wrong_metadata(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    obj: str,
+    field: str,
+    value: Any,
+) -> None:
+    config, endpoint = homeserver
+    master = with_secret_storage(endpoint)
+    published = getattr(endpoint, obj)
+    if field == "keys":
+        published[field].update(value)
+    else:
+        published[field] = value
+    if obj == "self_signing_keys":
+        # Keep the signature valid to isolate the metadata check.
+        fields = {key: val for key, val in published.items() if key != "signatures"}
+        master_id = unpadded(master.public_key().public_bytes_raw())
+        published["signatures"][USER][f"ed25519:{master_id}"] = unpadded(
+            master.sign(canonical(fields).encode())
+        )
+
+    with pytest.raises(SecretStorageError, match="master key"):
         await MatrixE2EE(config, store_path=tmp_path / "store").verify_device(
             recovery_key=recovery_key(STORAGE_KEY)
         )
@@ -1050,27 +1178,93 @@ async def test_verify_replaces_an_invalid_existing_signature(
 
     assert not result.already_signed
     assert len(endpoint.signature_uploads) == 1
+    assert endpoint.device_keys is not None
+    assert signature_is_valid(endpoint.device_keys, USER, self_signing_id())
+    assert (await e2ee.verify_device(recovery_key=recovery_key(STORAGE_KEY))).already_signed
+    assert len(endpoint.signature_uploads) == 1
 
 
-async def test_verify_refuses_a_device_listed_with_another_curve25519_key(
-    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_verify_reports_signature_upload_failures(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
 ) -> None:
     config, endpoint = homeserver
     with_secret_storage(endpoint)
-    published_device = MatrixE2EE._published_device  # noqa: SLF001
+    endpoint.signature_failures = {USER: {DEVICE: {"errcode": "M_INVALID_SIGNATURE"}}}
 
-    async def substituted(e2ee: MatrixE2EE, self_signing: str) -> dict[str, Any]:
-        device = await published_device(e2ee, self_signing)
-        return {**device, "keys": {**device["keys"], f"curve25519:{DEVICE}": unpadded(bytes(32))}}
-
-    monkeypatch.setattr(MatrixE2EE, "_published_device", substituted)
-
-    with pytest.raises(RuntimeError, match="other encryption keys"):
+    with pytest.raises(RuntimeError, match="rejected this device's signature"):
         await MatrixE2EE(config, store_path=tmp_path / "store").verify_device(
             recovery_key=recovery_key(STORAGE_KEY)
         )
+
+    assert len(endpoint.signature_uploads) == 1
+    assert endpoint.device_keys is not None
+    assert not signature_is_valid(endpoint.device_keys, USER, self_signing_id())
+
+
+async def test_verify_fails_if_homeserver_silently_keeps_an_invalid_signature(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+) -> None:
+    config, endpoint = homeserver
+    with_secret_storage(endpoint)
+    endpoint.keep_existing_signatures = True
+    e2ee = MatrixE2EE(config, store_path=tmp_path / "store")
+    await e2ee.setup()
+    assert endpoint.device_keys is not None
+    endpoint.device_keys["signatures"][USER][f"ed25519:{self_signing_id()}"] = unpadded(bytes(64))
+
+    with pytest.raises(RuntimeError, match="kept an invalid signature for this device"):
+        await e2ee.verify_device(recovery_key=recovery_key(STORAGE_KEY))
+
+    [uploaded] = endpoint.signature_uploads
+    assert signature_is_valid(uploaded[USER][DEVICE], USER, self_signing_id())
+    assert not signature_is_valid(endpoint.device_keys, USER, self_signing_id())
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda device: {**device, "keys": {**device["keys"], f"curve25519:{DEVICE}": "other"}},
+        lambda device: {**device, "user_id": "@other:example.com"},
+        lambda device: {**device, "device_id": "OTHER"},
+        lambda device: {**device, "algorithms": []},
+        lambda device: {**device, "signatures": {USER: {f"ed25519:{DEVICE}": "invalid"}}},
+    ],
+    ids=["curve25519", "user-id", "device-id", "tampered-fields", "invalid-self-signature"],
+)
+async def test_verify_refuses_an_unauthenticated_device_object(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tamper: Callable[[dict[str, Any]], dict[str, Any]],
+) -> None:
+    config, endpoint = homeserver
+    with_secret_storage(endpoint)
+    e2ee = MatrixE2EE(config, store_path=tmp_path / "store")
+    json_request = MatrixHTTP.json
+
+    async def substituted(
+        http: MatrixHTTP, method: str, path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        response = await json_request(http, method, path, **kwargs)
+        if path != "/_matrix/client/v3/keys/query":
+            return response
+        device = tamper(response["device_keys"][USER][DEVICE])
+        if device["user_id"] != USER or device["device_id"] != DEVICE:
+            # Isolate the ID checks from the self-signature check.
+            client = e2ee._client  # noqa: SLF001
+            assert client is not None
+            assert client.olm is not None
+            fields = {key: value for key, value in device.items() if key != "signatures"}
+            device["signatures"] = {
+                USER: {f"ed25519:{DEVICE}": client.olm.account.sign(canonical(fields))}
+            }
+        response["device_keys"][USER][DEVICE] = device
+        return response
+
+    monkeypatch.setattr(MatrixHTTP, "json", substituted)
+
+    with pytest.raises(RuntimeError, match="not signing"):
+        await e2ee.verify_device(recovery_key=recovery_key(STORAGE_KEY))
 
     assert endpoint.signature_uploads == []
 
@@ -1102,6 +1296,22 @@ async def test_verify_needs_exactly_one_credential(
         await e2ee.verify_device(recovery_key="key", passphrase="phrase")
 
 
+async def test_mistyped_recovery_key_is_rejected_before_opening_store(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+) -> None:
+    config, endpoint = homeserver
+    with_secret_storage(endpoint)
+    store = tmp_path / "store"
+
+    with pytest.raises(SecretStorageError, match="mistyped"):
+        await MatrixE2EE(config, store_path=store).verify_device(
+            recovery_key="1" + recovery_key(STORAGE_KEY)
+        )
+
+    assert not endpoint.requests
+    assert not store.exists()
+
+
 class ScriptedElement:
     """Another verified client of the user that verifies this device with emoji."""
 
@@ -1110,8 +1320,13 @@ class ScriptedElement:
         self.device = InitiatingDevice(USER, "ELEMENT")
         self.accept: dict[str, Any] = {}
         self.signature: str | None = None
+        self.include_master_mac = True
+        self.master_mac_input: str | None = None
+        self.event_after_key = "mac"
+        self.mac_after_confirm = False
         endpoint.other_devices["ELEMENT"] = signed_device_keys(USER, "ELEMENT", self.device.account)
         endpoint.long_poll_batches = [[self.event("request", self.device.request())]]
+        publish_cross_signing_keys(endpoint, self.device.master_key)
 
     def event(self, name: str, content: dict[str, Any]) -> dict[str, Any]:
         return {"sender": USER, "type": f"m.key.verification.{name}", "content": content}
@@ -1119,25 +1334,45 @@ class ScriptedElement:
     def answer(self, event_type: str, content: dict[str, Any]) -> list[dict[str, Any]]:
         assert self.endpoint.device_keys is not None
         if event_type == "m.key.verification.ready":
+            if content["transaction_id"] != self.device.transaction_id:
+                return []
             return [self.event("start", self.device.start())]
         if event_type == "m.key.verification.accept":
             self.accept = content
             return [self.event("key", self.device.key())]
         if event_type == "m.key.verification.key":
             self.device.receive_key(self.accept, content, DEVICE)
-            return [self.event("mac", self.device.mac(DEVICE))]
+            return self.after_key()
         if event_type == "m.key.verification.mac":
             our_key = self.endpoint.device_keys["keys"][f"ed25519:{DEVICE}"]
             self.device.check_mac(content, DEVICE, our_key)
-            return [self.event("done", {"transaction_id": self.device.transaction_id})]
+            done = self.event("done", self.transaction())
+            return [self.mac_event(), done] if self.mac_after_confirm else [done]
         if event_type == "m.key.verification.done":
-            self.endpoint.self_signing_keys = {
-                "keys": {f"ed25519:{self_signing_id()}": self_signing_id()}
-            }
             self.endpoint.device_keys["signatures"][USER][f"ed25519:{self_signing_id()}"] = (
                 self.signature or self_sign(self.endpoint.device_keys)
             )
         return []
+
+    def after_key(self) -> list[dict[str, Any]]:
+        if self.event_after_key == "cancel":
+            return [self.event("cancel", self.transaction(code="m.user", reason="Peer quit"))]
+        if self.event_after_key == "done":
+            return [self.event("done", self.transaction())]
+        return [] if self.mac_after_confirm else [self.mac_event()]
+
+    def transaction(self, **content: Any) -> dict[str, Any]:
+        return {"transaction_id": self.device.transaction_id, **content}
+
+    def mac_event(self) -> dict[str, Any]:
+        return self.event(
+            "mac",
+            self.device.mac(
+                DEVICE,
+                include_master=self.include_master_mac,
+                master_mac_input=self.master_mac_input,
+            ),
+        )
 
 
 async def test_emoji_verification_with_another_device_gets_this_device_signed(
@@ -1145,17 +1380,29 @@ async def test_emoji_verification_with_another_device_gets_this_device_signed(
 ) -> None:
     config, endpoint = homeserver
     endpoint.other_device = ScriptedElement(endpoint)
+    empty_long_poll = endpoint.idle_poll_started = asyncio.Event()
     shown: list[list[tuple[str, str]]] = []
+    notices: list[str] = []
+
+    def notify(message: str) -> None:
+        if not notices:
+            assert endpoint.device_keys is not None
+            assert not endpoint.syncs()
+        notices.append(message)
 
     async def confirm(verification: SasVerification) -> bool:
         shown.append(verification.emoji)
+        # The peer's MAC must be checked while the prompt is open, before the next idle poll.
+        await empty_long_poll.wait()
+        assert verification.their_mac_verified
         return True
 
     result = await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
-        confirm, lambda _message: None, max_wait=5
+        confirm, notify, max_wait=5
     )
 
     assert (result.verified_by, result.signed) == ("ELEMENT", True)
+    assert notices[0].startswith(f"Waiting for a verification request for device {DEVICE}.")
     assert len(shown) == 1
     assert len(shown[0]) == 7
     assert [event_type for event_type, _content in endpoint.sent_to_device] == [
@@ -1165,6 +1412,8 @@ async def test_emoji_verification_with_another_device_gets_this_device_signed(
         "m.key.verification.mac",
         "m.key.verification.done",
     ]
+    idle_poll, done_poll = endpoint.syncs()[-2:]
+    assert idle_poll["query"]["since"] == done_poll["query"]["since"]
 
 
 async def test_rejected_emoji_cancel_the_verification(
@@ -1210,7 +1459,7 @@ async def test_emoji_verification_rejects_an_invalid_signature(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("matrix_mcp.e2ee._SIGNATURE_CHECK_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr("matrix_mcp.device_verification._SIGNATURE_CHECK_INTERVAL_SECONDS", 0)
     config, endpoint = homeserver
     element = ScriptedElement(endpoint)
     element.signature = unpadded(bytes(64))
@@ -1221,6 +1470,34 @@ async def test_emoji_verification_rejects_an_invalid_signature(
     )
 
     assert (result.verified_by, result.signed) == ("ELEMENT", False)
+
+
+async def test_signature_query_failure_after_sas_does_not_fail_verification(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, endpoint = homeserver
+    endpoint.other_device = ScriptedElement(endpoint)
+    json_request = MatrixHTTP.json
+
+    async def broken_signature_query(
+        http: MatrixHTTP, method: str, path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        if path.endswith("/keys/query") and any(
+            event == "m.key.verification.done" for event, _ in endpoint.sent_to_device
+        ):
+            msg = "Could not query account keys"
+            raise RuntimeError(msg)
+        return await json_request(http, method, path, **kwargs)
+
+    monkeypatch.setattr(MatrixHTTP, "json", broken_signature_query)
+    result = await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+        always_confirm, lambda _message: None, max_wait=5
+    )
+
+    assert (result.verified_by, result.signed) == ("ELEMENT", False)
+    assert endpoint.sent_to_device[-1][0] == "m.key.verification.done"
 
 
 async def test_emoji_verification_answers_a_request_received_while_starting(
@@ -1238,6 +1515,109 @@ async def test_emoji_verification_answers_a_request_received_while_starting(
     assert (result.verified_by, result.signed) == ("ELEMENT", True)
 
 
+@pytest.mark.parametrize("paged", [False, True], ids=["one-batch", "two-pages"])
+async def test_startup_verification_skips_a_request_cancelled_before_sas(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path, *, paged: bool
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    fresh_request = endpoint.long_poll_batches.pop()[0]
+    cancelled_id = "cancelled-txn"
+    cancelled = element.event(
+        "request", {**element.device.request(), "transaction_id": cancelled_id}
+    )
+    cancel = element.event(
+        "cancel", {"transaction_id": cancelled_id, "code": "m.user", "reason": "Peer quit"}
+    )
+    endpoint.to_device_batches = (
+        [[cancelled], [cancel, fresh_request]] if paged else [[cancelled, cancel, fresh_request]]
+    )
+    notices: list[str] = []
+
+    result = await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+        always_confirm, notices.append, max_wait=5
+    )
+
+    assert result.signed
+    ready_transactions = [
+        content["transaction_id"]
+        for event, content in endpoint.sent_to_device
+        if event == "m.key.verification.ready"
+    ]
+    expected = (
+        [cancelled_id, element.device.transaction_id] if paged else [element.device.transaction_id]
+    )
+    assert ready_transactions == expected
+    assert any("cancelled" in notice for notice in notices) is paged
+
+
+async def test_emoji_cli_eof_cancels_the_peer_once_and_exits_cleanly(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    config_path = tmp_path / "config.json"
+    config.save(config_path)
+    monkeypatch.setattr("matrix_mcp.e2ee.default_config_path", lambda: config_path)
+
+    # Run the CLI off the test loop so the fake homeserver keeps serving it.
+    result = await asyncio.to_thread(
+        CliRunner().invoke,
+        app,
+        ["e2ee", "verify", "--emoji", "--config", str(config_path)],
+        input="",
+    )
+
+    cancels = [
+        content
+        for event, content in endpoint.sent_to_device
+        if event == "m.key.verification.cancel"
+    ]
+    assert cancels == [element.transaction(code="m.user", reason="User cancelled")]
+    assert result.exit_code == 1
+    assert result.stderr.strip() == "User cancelled"
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("error", [ClientConnectionError, TimeoutError])
+async def test_emoji_cli_reports_a_connection_failure_during_verification(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    config_path = tmp_path / "config.json"
+    config.save(config_path)
+    monkeypatch.setattr("matrix_mcp.e2ee.default_config_path", lambda: config_path)
+    sync = AsyncClient.sync
+
+    async def disconnect_after_ready(client: AsyncClient, **kwargs: Any) -> object:
+        if any(event == "m.key.verification.ready" for event, _ in endpoint.sent_to_device):
+            raise error
+        response: object = await sync(client, **kwargs)
+        return response
+
+    monkeypatch.setattr(AsyncClient, "sync", disconnect_after_ready)
+    result = await asyncio.to_thread(
+        CliRunner().invoke, app, ["e2ee", "verify", "--emoji", "--config", str(config_path)]
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr.strip() == "Matrix connection failed during the verification"
+    assert "Traceback" not in result.output
+    assert endpoint.sent_to_device[-1] == (
+        "m.key.verification.cancel",
+        element.transaction(code="m.user", reason="User cancelled"),
+    )
+
+
 async def test_emoji_verification_ignores_a_malformed_request(
     homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
 ) -> None:
@@ -1253,29 +1633,254 @@ async def test_emoji_verification_ignores_a_malformed_request(
             always_confirm, notices.append, max_wait=0.5
         )
 
-    assert any("does not offer emoji" in notice for notice in notices)
+    assert any("does not offer SAS verification" in notice for notice in notices)
     assert endpoint.sent_to_device == []
 
 
-async def test_emoji_verification_stops_when_the_key_query_fails(
-    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+@pytest.mark.parametrize("failure", ["query", "ready", "ready-html", "sync-status"])
+async def test_startup_verification_request_is_retried_after_a_failed_reply(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path, failure: str
 ) -> None:
     config, endpoint = homeserver
-    endpoint.other_device = ScriptedElement(endpoint)
     store = tmp_path / "store"
     await MatrixE2EE(config, store_path=store).setup()
-    endpoint.failing_key_queries_from = endpoint.key_queries + 2
+    endpoint.other_device = ScriptedElement(endpoint)
+    startup_token = f"batch-{endpoint.batch}"
+    endpoint.replay_batches[startup_token] = endpoint.long_poll_batches.pop()
+    if failure == "query":
+        endpoint.failing_key_queries_from = endpoint.key_queries + 2
+        expected = "cannot look up the requesting device"
+    elif failure == "sync-status":
+        endpoint.sync_status = 502
+        expected = "Matrix sync failed during the verification"
+    else:
+        endpoint.failing_to_device = "m.key.verification.ready"
+        if failure == "ready-html":
+            endpoint.to_device_failure_status = 502
+        expected = r"Could not send the m\.key\.verification\.ready message"
 
-    with pytest.raises(RuntimeError, match="cannot look up the requesting device"):
+    with pytest.raises(RuntimeError, match=expected):
         await MatrixE2EE(config, store_path=store).verify_with_device(
             always_confirm, lambda _message: None, max_wait=5
         )
 
     assert endpoint.sent_to_device == []
-    request_batch = next(sync for sync in endpoint.syncs() if "timeout" in sync["query"])
+    syncs_before_retry = len(endpoint.syncs())
+    assert syncs_before_retry == 2  # Setup, then one sync that returned the request.
     endpoint.failing_key_queries_from = None
+    endpoint.failing_to_device = None
+    endpoint.sync_status = 200
+    result = await MatrixE2EE(config, store_path=store).verify_with_device(
+        always_confirm, lambda _message: None, max_wait=5
+    )
+    assert endpoint.syncs()[syncs_before_retry]["query"]["since"] == startup_token
+    assert result.signed
+
+
+async def test_failed_mac_after_ready_cancels_the_peer(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    endpoint.failing_to_device = "m.key.verification.mac"
+    endpoint.to_device_failure_status = 500
+
+    with pytest.raises(RuntimeError, match=r"Could not send the m\.key\.verification\.mac message"):
+        await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+            always_confirm, lambda _message: None, max_wait=5
+        )
+
+    assert endpoint.sent_to_device[0][0] == "m.key.verification.ready"
+    cancels = [
+        content
+        for event, content in endpoint.sent_to_device
+        if event == "m.key.verification.cancel"
+    ]
+    assert cancels == [element.transaction(code="m.user", reason="User cancelled")]
+
+
+async def test_failed_done_does_not_commit_its_sync_batch(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    element.mac_after_confirm = True
+    endpoint.other_device = element
+    endpoint.failing_to_device = "m.key.verification.done"
+    store = tmp_path / "store"
+
+    with pytest.raises(
+        RuntimeError, match=r"Could not send the m\.key\.verification\.done message"
+    ):
+        await MatrixE2EE(config, store_path=store).verify_with_device(
+            always_confirm, lambda _message: None, max_wait=5
+        )
+
+    failed_batch_since = endpoint.syncs()[-1]["query"]["since"]
+    syncs_before_setup = len(endpoint.syncs())
     await MatrixE2EE(config, store_path=store).setup()
-    assert endpoint.syncs()[-1]["query"]["since"] == request_batch["query"]["since"]
+    assert endpoint.syncs()[syncs_before_setup]["query"]["since"] == failed_batch_since
+
+
+async def test_emoji_verification_cancels_on_forged_master_key_mac(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path
+) -> None:
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    element.master_mac_input = "different-master-key"
+    endpoint.other_device = element
+
+    with pytest.raises(VerificationCancelledError) as error:
+        await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+            always_confirm, lambda _message: None, max_wait=5
+        )
+
+    assert error.value.code == "m.key_mismatch"
+    event_type, content = endpoint.sent_to_device[-1]
+    assert (event_type, content["code"]) == ("m.key.verification.cancel", "m.key_mismatch")
+
+
+@pytest.mark.parametrize(
+    "missing_proof",
+    ["master-mac", "master-key-malformed", "ssk-signature", "ssk-key-malformed", "master-rotated"],
+)
+async def test_sas_does_not_trust_an_unproven_cross_signing_chain(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_proof: str,
+) -> None:
+    monkeypatch.setattr("matrix_mcp.device_verification._SIGNATURE_CHECK_INTERVAL_SECONDS", 0)
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    if missing_proof == "master-mac":
+        element.include_master_mac = False
+    elif missing_proof == "master-key-malformed":
+        assert endpoint.master_keys is not None
+        endpoint.master_keys["keys"] = []
+    elif missing_proof in ("ssk-signature", "ssk-key-malformed"):
+        assert endpoint.self_signing_keys is not None
+        if missing_proof == "ssk-signature":
+            endpoint.self_signing_keys.pop("signatures")
+        else:
+            endpoint.self_signing_keys["keys"] = []
+
+    async def confirm(_verification: SasVerification) -> bool:
+        if missing_proof == "master-rotated":
+            publish_cross_signing_keys(endpoint, Ed25519PrivateKey.generate())
+        return True
+
+    result = await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+        confirm, lambda _message: None, max_wait=5
+    )
+
+    assert (result.verified_by, result.signed) == ("ELEMENT", False)
+    assert endpoint.device_keys is not None
+    assert signature_is_valid(endpoint.device_keys, USER, self_signing_id())
+    if missing_proof in ("master-mac", "master-key-malformed"):
+        done = next(
+            i
+            for i, request in enumerate(endpoint.requests)
+            if "/m.key.verification.done/" in request["path"]
+        )
+        assert not any(
+            request["path"].endswith("/keys/query") for request in endpoint.requests[done:]
+        )
+
+
+@pytest.mark.parametrize("stop", ["timeout", "local", "peer", "premature-done"])
+async def test_verification_can_stop_while_confirmation_is_pending(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint], tmp_path: Path, stop: str
+) -> None:
+    config, endpoint = homeserver
+    endpoint.idle_poll_started = asyncio.Event()
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    if stop in ("peer", "premature-done"):
+        element.event_after_key = "cancel" if stop == "peer" else "done"
+    prompted, prompt_closed = asyncio.Event(), asyncio.Event()
+
+    async def confirm(_verification: SasVerification) -> bool:
+        prompted.set()
+        try:
+            await asyncio.Future[bool]()
+        finally:
+            prompt_closed.set()
+        return False
+
+    e2ee = MatrixE2EE(config, store_path=tmp_path / "store")
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            e2ee.verify_with_device(
+                confirm, lambda _message: None, max_wait=1 if stop == "timeout" else 4
+            )
+        )
+        await prompted.wait()
+        if stop == "local":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            message = {
+                "timeout": "in time",
+                "peer": "Peer quit",
+                "premature-done": "Unexpected verification",
+            }[stop]
+            with pytest.raises(RuntimeError, match=message):
+                await task
+
+    assert prompt_closed.is_set()
+    cancels = [
+        content
+        for event, content in endpoint.sent_to_device
+        if event == "m.key.verification.cancel"
+    ]
+    if stop == "peer":
+        assert not cancels
+    else:
+        code, reason = {
+            "timeout": ("m.timeout", "Timed out"),
+            "local": ("m.user", "User cancelled"),
+            "premature-done": ("m.unexpected_message", "Unexpected verification message"),
+        }[stop]
+        assert cancels == [element.transaction(code=code, reason=reason)]
+
+
+@pytest.mark.parametrize("delta_ms", [-10 * 60_000 - 1, 5 * 60_000 + 1, True, "now"])
+async def test_only_fresh_verification_requests_take_the_active_slot(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delta_ms: int | str,
+) -> None:
+    now = 1_700_000_000_000
+    monkeypatch.setattr(
+        "matrix_mcp.device_verification.time", SimpleNamespace(time=lambda: now / 1000)
+    )
+    config, endpoint = homeserver
+    element = ScriptedElement(endpoint)
+    endpoint.other_device = element
+    timestamp = now + delta_ms if type(delta_ms) is int else delta_ms
+    invalid = {**element.device.request(), "timestamp": timestamp, "transaction_id": "ignore-me"}
+    endpoint.long_poll_batches[0] = [
+        element.event("request", invalid),
+        element.event("request", element.device.request(now)),
+    ]
+    notices: list[str] = []
+
+    result = await MatrixE2EE(config, store_path=tmp_path / "store").verify_with_device(
+        always_confirm, notices.append, max_wait=5
+    )
+
+    assert result.signed
+    expired = f"Ignored an expired verification request from device {element.device.device_id}"
+    assert (expired in notices) is (type(delta_ms) is int)
+    assert all(
+        content["transaction_id"] == element.device.transaction_id
+        for _, content in endpoint.sent_to_device
+    )
 
 
 async def test_unexpected_verification_message_cancels(

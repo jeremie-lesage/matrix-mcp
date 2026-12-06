@@ -3,9 +3,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 from typing import Any
 
 import vodozemac
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from tests.secret_storage_helpers import unpadded
 
 V2_MAC = "hkdf-hmac-sha256.v2"
 
@@ -41,6 +45,7 @@ class InitiatingDevice:
         self.user_id = user_id
         self.device_id = device_id
         self.account = vodozemac.Account()
+        self.master_key = Ed25519PrivateKey.generate()
         self.transaction_id = transaction_id
         self.mac_methods = mac_methods or [V2_MAC, "hkdf-hmac-sha256"]
         self._sas = vodozemac.Sas()
@@ -52,22 +57,26 @@ class InitiatingDevice:
     def ed25519(self) -> str:
         return self.account.ed25519_key.to_base64()
 
-    def request(self) -> dict[str, Any]:
+    @property
+    def master_id(self) -> str:
+        return unpadded(self.master_key.public_key().public_bytes_raw())
+
+    def request(self, timestamp: int | None = None) -> dict[str, Any]:
         return {
             "from_device": self.device_id,
             "methods": ["m.sas.v1", "m.qr_code.show.v1", "m.reciprocate.v1"],
-            "timestamp": 1,
+            "timestamp": int(time.time() * 1000) if timestamp is None else timestamp,
             "transaction_id": self.transaction_id,
         }
 
-    def start(self) -> dict[str, Any]:
+    def start(self, strings: tuple[str, ...] = ("decimal", "emoji")) -> dict[str, Any]:
         self.start_content = {
             "from_device": self.device_id,
             "method": "m.sas.v1",
             "key_agreement_protocols": ["curve25519-hkdf-sha256", "curve25519"],
             "hashes": ["sha256"],
             "message_authentication_codes": self.mac_methods,
-            "short_authentication_string": ["decimal", "emoji"],
+            "short_authentication_string": list(strings),
             "transaction_id": self.transaction_id,
         }
         return self.start_content
@@ -90,7 +99,14 @@ class InitiatingDevice:
         sas_bytes = self.established.bytes(info)
         return list(sas_bytes.emoji_indices), sas_bytes.decimals
 
-    def mac(self, responder_device: str, *, device_key: str | None = None) -> dict[str, Any]:
+    def mac(
+        self,
+        responder_device: str,
+        *,
+        device_key: str | None = None,
+        include_master: bool = True,
+        master_mac_input: str | None = None,
+    ) -> dict[str, Any]:
         info = (
             f"MATRIX_KEY_VERIFICATION_MAC{self.user_id}{self.device_id}"
             f"{self.user_id}{responder_device}{self.transaction_id}"
@@ -99,10 +115,12 @@ class InitiatingDevice:
             f"ed25519:{self.device_id}": self.established.calculate_mac(
                 device_key or self.ed25519, info + f"ed25519:{self.device_id}"
             ),
-            "ed25519:MASTERKEY": self.established.calculate_mac(
-                "MASTERKEY", info + "ed25519:MASTERKEY"
-            ),
         }
+        if include_master:
+            key_id = f"ed25519:{self.master_id}"
+            macs[key_id] = self.established.calculate_mac(
+                master_mac_input or self.master_id, info + key_id
+            )
         return {
             "transaction_id": self.transaction_id,
             "mac": macs,
