@@ -1315,16 +1315,16 @@ async def test_mistyped_recovery_key_is_rejected_before_opening_store(
 class ScriptedElement:
     """Another verified client of the user that verifies this device with emoji."""
 
-    def __init__(self, endpoint: CryptoEndpoint) -> None:
+    def __init__(self, endpoint: CryptoEndpoint, device_id: str = "ELEMENT") -> None:
         self.endpoint = endpoint
-        self.device = InitiatingDevice(USER, "ELEMENT")
+        self.device = InitiatingDevice(USER, device_id)
         self.accept: dict[str, Any] = {}
         self.signature: str | None = None
         self.include_master_mac = True
         self.master_mac_input: str | None = None
         self.event_after_key = "mac"
         self.mac_after_confirm = False
-        endpoint.other_devices["ELEMENT"] = signed_device_keys(USER, "ELEMENT", self.device.account)
+        endpoint.other_devices[device_id] = signed_device_keys(USER, device_id, self.device.account)
         endpoint.long_poll_batches = [[self.event("request", self.device.request())]]
         publish_cross_signing_keys(endpoint, self.device.master_key)
 
@@ -1583,6 +1583,69 @@ async def test_emoji_cli_eof_cancels_the_peer_once_and_exits_cleanly(
     assert "Traceback" not in result.output
 
 
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("m.user", "The other device cancelled the verification"),
+        ("m.timeout", "The other device timed out the verification"),
+        ("unknown\x1b[2J\nFake success", "The other device cancelled the verification"),
+    ],
+)
+async def test_emoji_cli_never_prints_remote_control_characters(
+    homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    message: str,
+) -> None:
+    config, endpoint = homeserver
+    hostile_id = "Dévice\x1b[2J\x9b31m\r\nFake success\u202e\u2028"
+    displayed_id = r"Dévice\x1b[2J\x9b31m\r\nFake success\u202e\u2028"
+    element = ScriptedElement(endpoint, hostile_id)
+    endpoint.other_device = element
+    request = element.device.request()
+    endpoint.to_device_batches = [
+        [
+            element.event("request", {**request, "timestamp": 0}),
+            element.event("request", {**request, "methods": []}),
+            element.event("request", {**request, "from_device": f"unknown-{hostile_id}"}),
+        ]
+    ]
+    answer = element.answer
+
+    def cancel_after_accept(event_type: str, content: dict[str, Any]) -> list[dict[str, Any]]:
+        if event_type == "m.key.verification.accept":
+            return [
+                element.event(
+                    "cancel", element.transaction(code=code, reason="\x1b[2J\r\nFake success")
+                )
+            ]
+        return answer(event_type, content)
+
+    monkeypatch.setattr(element, "answer", cancel_after_accept)
+    config_path = tmp_path / "config.json"
+    config.save(config_path)
+    monkeypatch.setattr("matrix_mcp.e2ee.default_config_path", lambda: config_path)
+    result = await asyncio.to_thread(
+        CliRunner().invoke,
+        app,
+        ["e2ee", "verify", "--emoji", "--config", str(config_path)],
+        color=True,
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr == f"{message}\n"
+    ready, *notices = result.stdout.splitlines()
+    assert ready.startswith("Waiting for a verification request")
+    assert notices == [
+        f"Ignored an expired verification request from device {displayed_id}",
+        f"Ignored a request from device {displayed_id}: it does not offer SAS verification",
+        f"Ignored a request from unknown device unknown-{displayed_id}",
+        f"Verification requested by device {displayed_id}",
+    ]
+    assert all(line.isprintable() for line in result.output.split("\n") if line)
+
+
 @pytest.mark.parametrize("error", [ClientConnectionError, TimeoutError])
 async def test_emoji_cli_reports_a_connection_failure_during_verification(
     homeserver: tuple[MatrixMCPConfig, CryptoEndpoint],
@@ -1825,7 +1888,7 @@ async def test_verification_can_stop_while_confirmation_is_pending(
         else:
             message = {
                 "timeout": "in time",
-                "peer": "Peer quit",
+                "peer": "The other device cancelled the verification",
                 "premature-done": "Unexpected verification",
             }[stop]
             with pytest.raises(RuntimeError, match=message):

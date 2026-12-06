@@ -55,6 +55,13 @@ _SIGNATURE_CHECKS = 5
 _SIGNATURE_CHECK_INTERVAL_SECONDS = 2.0
 
 
+def escape_terminal_text(value: str) -> str:
+    """Render untrusted text as a single printable line for terminal display."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in value
+    )
+
+
 @dataclass(frozen=True)
 class InteractiveVerification:
     verified_by: str
@@ -256,18 +263,16 @@ class DeviceVerifier:
                         client, verification, "m.key.verification.ready", verification.ready()
                     )
                     attempt.active = verification
-                    notify(f"Verification requested by device {verification.their_device_id}")
+                    peer = escape_terminal_text(verification.their_device_id)
+                    notify(f"Verification requested by device {peer}")
             elif txn == verification.transaction_id:
                 if event_type == "m.key.verification.cancel":
                     attempt.active = None
                     if verification.accepted:
-                        msg = (
-                            f"The other device cancelled the verification: {content.get('reason')}"
-                        )
+                        msg = _peer_cancellation_message(content.get("code"))
                         raise RuntimeError(msg)
-                    notify(
-                        f"Device {verification.their_device_id} cancelled its verification request"
-                    )
+                    peer = escape_terminal_text(verification.their_device_id)
+                    notify(f"Device {peer} cancelled its verification request")
                     continue
                 await self._verification_step(
                     client, verification, event_type, content, their_done=attempt.their_done
@@ -300,14 +305,13 @@ class DeviceVerifier:
         latest = now + _MAX_REQUEST_CLOCK_SKEW_MILLISECONDS
         if not isinstance(timestamp, int) or isinstance(timestamp, bool):
             return None
+        peer = escape_terminal_text(from_device)
         if not earliest <= timestamp <= latest:
-            notify(f"Ignored an expired verification request from device {from_device}")
+            notify(f"Ignored an expired verification request from device {peer}")
             return None
         methods = content.get("methods")
         if not isinstance(methods, list) or SAS_METHOD not in methods:
-            notify(
-                f"Ignored a request from device {from_device}: it does not offer SAS verification"
-            )
+            notify(f"Ignored a request from device {peer}: it does not offer SAS verification")
             return None
         olm = require_olm(client)
         olm.users_for_key_query.add(self._user_id)
@@ -320,7 +324,7 @@ class DeviceVerifier:
             None,
         )
         if device is None:
-            notify(f"Ignored a request from unknown device {from_device}")
+            notify(f"Ignored a request from unknown device {peer}")
             return None
         response = await self._query_account_keys()
         if response.get("failures"):
@@ -466,6 +470,18 @@ class DeviceVerifier:
         return (
             key if key is not None and signature_is_valid(ssk, self._user_id, master_key) else None
         )
+
+
+def _peer_cancellation_message(code: object) -> str:
+    match code:
+        case "m.timeout":
+            return "The other device timed out the verification"
+        case "m.mismatched_sas":
+            return "The other device reported that the verification codes did not match"
+        case "m.key_mismatch":
+            return "The other device reported a key mismatch"
+        case _:
+            return "The other device cancelled the verification"
 
 
 def _nested_dict(obj: Any, *path: str) -> dict[str, Any] | None:

@@ -912,6 +912,27 @@ def test_e2ee_verify_prompts_about_numbers_for_decimal_only_sas(
     assert "same emoji" not in result.output
 
 
+@pytest.mark.parametrize("signed", [True, False])
+def test_e2ee_verify_escapes_the_peer_id_in_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, signed: bool
+) -> None:
+    config = tmp_path / "config.json"
+    write_config(config)
+
+    async def verify(_device: FakeE2EE, *_args: Any) -> InteractiveVerification:
+        return InteractiveVerification("Peer\x1b[2J\r\nSecond line", signed=signed)
+
+    monkeypatch.setattr(FakeE2EE, "verify_with_device", verify)
+    result = CliRunner().invoke(
+        app, ["e2ee", "verify", "--emoji", "--config", str(config)], color=True
+    )
+
+    assert result.exit_code == 0
+    [line] = result.output.splitlines()
+    assert r"Peer\x1b[2J\r\nSecond line" in line
+    assert line.isprintable()
+
+
 def test_auth_logout_removes_the_device_encryption_store(tmp_path: Path) -> None:
     config = tmp_path / "config.json"
     store = e2ee_store_path(write_config(config))

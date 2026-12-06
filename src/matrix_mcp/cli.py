@@ -425,6 +425,7 @@ def e2ee_verify(
 
 
 def _verify_with_emoji(settings: MatrixMCPConfig) -> None:
+    from matrix_mcp.device_verification import escape_terminal_text
     from matrix_mcp.e2ee import MatrixE2EE
     from matrix_mcp.sas_verification import VerificationCancelledError
 
@@ -449,13 +450,14 @@ def _verify_with_emoji(settings: MatrixMCPConfig) -> None:
     except (RuntimeError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
+    peer = escape_terminal_text(result.verified_by)
     if not result.signed:
         typer.echo(
-            f"Verified with device {result.verified_by}, but could not confirm this device is "
+            f"Verified with device {peer}, but could not confirm this device is "
             "cross-signed; check the session list there"
         )
         return
-    typer.echo(f"Device {settings.device_id} verified by device {result.verified_by}")
+    typer.echo(f"Device {settings.device_id} verified by device {peer}")
 
 
 async def _ask(question: str) -> bool:
